@@ -174,3 +174,8 @@ body {
   color: var(--sub-color);
   border-bottom-color: var(--sub-color);
 }
+
+.tab-btn.active-saved {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}

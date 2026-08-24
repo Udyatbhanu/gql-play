@@ -10,6 +10,13 @@ import {
   type Schema,
 } from "./graphql";
 import { httpFetch } from "./http";
+import {
+  loadSavedQueries,
+  loadSession,
+  persistSavedQueries,
+  saveSession,
+  type SavedQuery,
+} from "./storage";
 import "./theme.css";
 
 function Logo({ size = 20, strokeWidth = 24 }: { size?: number; strokeWidth?: number }) {
@@ -29,17 +36,47 @@ function Logo({ size = 20, strokeWidth = 24 }: { size?: number; strokeWidth?: nu
   );
 }
 
-const TABS: OperationKind[] = ["query", "mutation", "subscription"];
+/**
+ * Tauri's `invoke` (used internally by the HTTP plugin) rejects with whatever
+ * the Rust side returns, which is often a plain string rather than an Error.
+ */
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message || "Unknown error";
+  if (typeof err === "string") return err;
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return "Unknown error";
+  }
+}
+
+type SidebarTab = OperationKind | "saved";
+const TABS: SidebarTab[] = ["query", "mutation", "subscription", "saved"];
 const RESULT_TABS = ["response", "variables", "headers"] as const;
 type ResultTab = (typeof RESULT_TABS)[number];
 
+function colorForKind(kind: OperationKind): string {
+  return kind === "query"
+    ? "var(--query-color)"
+    : kind === "mutation"
+      ? "var(--mutation-color)"
+      : "var(--sub-color)";
+}
+
 export default function App() {
-  const [endpoint, setEndpoint] = useState("https://countries.trevorblades.com/");
-  const [headers, setHeaders] = useState('{\n  "Content-Type": "application/json"\n}');
+  const [endpoint, setEndpoint] = useState(
+    () => loadSession()?.endpoint ?? "https://countries.trevorblades.com/",
+  );
+  const [headers, setHeaders] = useState(
+    () => loadSession()?.headers ?? '{\n  "Content-Type": "application/json"\n}',
+  );
+  const [savedQueries, setSavedQueries] = useState<SavedQuery[]>(() => loadSavedQueries());
+  const [showSaveBar, setShowSaveBar] = useState(false);
+  const [saveLabel, setSaveLabel] = useState("");
   const [schema, setSchema] = useState<Schema | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
-  const [kind, setKind] = useState<OperationKind>("query");
+  const [kind, setKind] = useState<SidebarTab>("query");
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<Operation | null>(null);
   const [document, setDocument] = useState("");
@@ -54,14 +91,19 @@ export default function App() {
   const dragging = useRef(false);
   const splitRef = useRef<HTMLDivElement | null>(null);
 
+  useEffect(() => {
+    saveSession({ endpoint, headers });
+  }, [endpoint, headers]);
+
+  useEffect(() => {
+    persistSavedQueries(savedQueries);
+  }, [savedQueries]);
+
   const parsedHeaders = useCallback((): Record<string, string> => {
-    let result: Record<string, string> = { "Content-Type": "application/json" };
-    try {
-      result = { ...result, ...JSON.parse(headers) };
-    } catch {
-      // ignore malformed header JSON and fall back to the default headers
-    }
-    return result;
+    const result: Record<string, string> = { "Content-Type": "application/json" };
+    const trimmed = headers.trim();
+    if (!trimmed) return result;
+    return { ...result, ...JSON.parse(trimmed) };
   }, [headers]);
 
   const connect = useCallback(async () => {
@@ -85,7 +127,7 @@ export default function App() {
         next.queries.length ? "query" : next.mutations.length ? "mutation" : "subscription",
       );
     } catch (err) {
-      setConnectError((err as Error).message ?? "Unknown error");
+      setConnectError(errorMessage(err));
     } finally {
       setConnecting(false);
     }
@@ -100,9 +142,62 @@ export default function App() {
       setRunError(null);
       setElapsed(null);
       setResultTab("response");
+      setShowSaveBar(false);
     },
     [schema],
   );
+
+  const confirmSaveQuery = useCallback(() => {
+    if (!selected) return;
+    try {
+      const label = saveLabel.trim() || selected.name;
+      const entry: SavedQuery = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        endpoint,
+        kind: selected.kind,
+        operationName: selected.name,
+        label,
+        document,
+        variables,
+        savedAt: Date.now(),
+      };
+      setSavedQueries((prev) => [...prev, entry]);
+      setShowSaveBar(false);
+    } catch (err) {
+      setConnectError(`Failed to save query: ${errorMessage(err)}`);
+    }
+  }, [selected, saveLabel, endpoint, document, variables]);
+
+  const loadSavedQuery = useCallback(
+    (saved: SavedQuery) => {
+      const pool =
+        saved.kind === "query"
+          ? schema?.queries
+          : saved.kind === "mutation"
+            ? schema?.mutations
+            : schema?.subscriptions;
+      const op = pool?.find((candidate) => candidate.name === saved.operationName);
+      if (!op) {
+        setConnectError(
+          `Operation "${saved.operationName}" not found in the current schema — connect to the matching endpoint first.`,
+        );
+        return;
+      }
+      setSelected(op);
+      setDocument(saved.document);
+      setVariables(saved.variables);
+      setResponse(null);
+      setRunError(null);
+      setElapsed(null);
+      setResultTab("response");
+      setShowSaveBar(false);
+    },
+    [schema],
+  );
+
+  const deleteSavedQuery = useCallback((id: string) => {
+    setSavedQueries((prev) => prev.filter((q) => q.id !== id));
+  }, []);
 
   const run = useCallback(async () => {
     setRunning(true);
@@ -127,7 +222,7 @@ export default function App() {
       setResultTab("response");
     } catch (err) {
       setElapsed(Date.now() - started);
-      setRunError((err as Error).message ?? "Request failed");
+      setRunError(errorMessage(err));
     } finally {
       setRunning(false);
     }
@@ -159,7 +254,7 @@ export default function App() {
   }, [run, selected]);
 
   const operations = (
-    schema
+    schema && kind !== "saved"
       ? kind === "query"
         ? schema.queries
         : kind === "mutation"
@@ -168,12 +263,12 @@ export default function App() {
       : []
   ).filter((op) => op.name.toLowerCase().includes(filter.toLowerCase()));
 
-  const kindColor =
-    kind === "query"
-      ? "var(--query-color)"
-      : kind === "mutation"
-        ? "var(--mutation-color)"
-        : "var(--sub-color)";
+  const endpointSavedQueries = savedQueries.filter((q) => q.endpoint === endpoint);
+  const filteredSavedQueries = endpointSavedQueries.filter(
+    (q) =>
+      q.label.toLowerCase().includes(filter.toLowerCase()) ||
+      q.operationName.toLowerCase().includes(filter.toLowerCase()),
+  );
 
   return (
     <div
@@ -432,7 +527,9 @@ export default function App() {
                     ? schema.queries.length
                     : tab === "mutation"
                       ? schema.mutations.length
-                      : schema.subscriptions.length;
+                      : tab === "subscription"
+                        ? schema.subscriptions.length
+                        : endpointSavedQueries.length;
                 return (
                   <button
                     key={tab}
@@ -459,7 +556,7 @@ export default function App() {
               <input
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
-                placeholder="filter…"
+                placeholder={kind === "saved" ? "search saved…" : "filter…"}
                 style={{
                   width: "100%",
                   background: "var(--surface2)",
@@ -476,73 +573,153 @@ export default function App() {
             </div>
 
             <div style={{ flex: 1, overflowY: "auto" }}>
-              {operations.length === 0 && (
-                <p
-                  style={{
-                    padding: "16px 12px",
-                    fontFamily: "var(--mono)",
-                    fontSize: 11,
-                    color: "var(--muted)",
-                  }}
-                >
-                  No operations found.
-                </p>
-              )}
-              {operations.map((op) => (
-                <div
-                  key={op.name}
-                  className={`op-item${
-                    selected?.name === op.name && selected?.kind === op.kind ? " active" : ""
-                  }`}
-                  onClick={() => selectOperation(op)}
-                  style={{ padding: "9px 12px 9px 14px" }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span
-                      style={{
-                        fontFamily: "var(--mono)",
-                        fontSize: 10,
-                        fontWeight: 600,
-                        color: kindColor,
-                        letterSpacing: "0.06em",
-                        opacity: 0.7,
-                        flexShrink: 0,
-                      }}
-                    >
-                      {op.kind === "query" ? "Q" : op.kind === "mutation" ? "M" : "S"}
-                    </span>
-                    <span
-                      style={{
-                        fontFamily: "var(--mono)",
-                        fontSize: 12,
-                        color: op.isDeprecated ? "var(--muted)" : "var(--text)",
-                        textDecoration: op.isDeprecated ? "line-through" : "none",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {op.name}
-                    </span>
-                  </div>
-                  {op.description && (
+              {kind === "saved" ? (
+                <>
+                  {filteredSavedQueries.length === 0 && (
                     <p
                       style={{
-                        margin: "3px 0 0 16px",
-                        fontFamily: "var(--sans)",
-                        fontSize: 10,
+                        padding: "16px 12px",
+                        fontFamily: "var(--mono)",
+                        fontSize: 11,
                         color: "var(--muted)",
-                        lineHeight: 1.4,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
                       }}
                     >
-                      {op.description}
+                      {endpointSavedQueries.length === 0
+                        ? "No saved queries for this endpoint yet."
+                        : "No saved queries match."}
                     </p>
                   )}
-                </div>
-              ))}
+                  {filteredSavedQueries.map((saved) => (
+                    <div
+                      key={saved.id}
+                      className="op-item"
+                      onClick={() => loadSavedQuery(saved)}
+                      style={{
+                        padding: "9px 8px 9px 14px",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontFamily: "var(--mono)",
+                          fontSize: 10,
+                          fontWeight: 600,
+                          color: colorForKind(saved.kind),
+                          letterSpacing: "0.06em",
+                          opacity: 0.7,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {saved.kind === "query" ? "Q" : saved.kind === "mutation" ? "M" : "S"}
+                      </span>
+                      <span
+                        style={{
+                          fontFamily: "var(--mono)",
+                          fontSize: 12,
+                          color: "var(--text)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          flex: 1,
+                        }}
+                      >
+                        {saved.label}
+                      </span>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteSavedQuery(saved.id);
+                        }}
+                        title="Delete saved query"
+                        style={{
+                          background: "none",
+                          border: "none",
+                          cursor: "pointer",
+                          color: "var(--muted)",
+                          fontFamily: "var(--mono)",
+                          fontSize: 11,
+                          padding: "0 4px",
+                          flexShrink: 0,
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </>
+              ) : (
+                <>
+                  {operations.length === 0 && (
+                    <p
+                      style={{
+                        padding: "16px 12px",
+                        fontFamily: "var(--mono)",
+                        fontSize: 11,
+                        color: "var(--muted)",
+                      }}
+                    >
+                      No operations found.
+                    </p>
+                  )}
+                  {operations.map((op) => (
+                    <div
+                      key={op.name}
+                      className={`op-item${
+                        selected?.name === op.name && selected?.kind === op.kind ? " active" : ""
+                      }`}
+                      onClick={() => selectOperation(op)}
+                      style={{ padding: "9px 12px 9px 14px" }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span
+                          style={{
+                            fontFamily: "var(--mono)",
+                            fontSize: 10,
+                            fontWeight: 600,
+                            color: colorForKind(op.kind),
+                            letterSpacing: "0.06em",
+                            opacity: 0.7,
+                            flexShrink: 0,
+                          }}
+                        >
+                          {op.kind === "query" ? "Q" : op.kind === "mutation" ? "M" : "S"}
+                        </span>
+                        <span
+                          style={{
+                            fontFamily: "var(--mono)",
+                            fontSize: 12,
+                            color: op.isDeprecated ? "var(--muted)" : "var(--text)",
+                            textDecoration: op.isDeprecated ? "line-through" : "none",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {op.name}
+                        </span>
+                      </div>
+                      {op.description && (
+                        <p
+                          style={{
+                            margin: "3px 0 0 16px",
+                            fontFamily: "var(--sans)",
+                            fontSize: 10,
+                            color: "var(--muted)",
+                            lineHeight: 1.4,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {op.description}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </>
+              )}
             </div>
 
             <div
@@ -587,7 +764,7 @@ export default function App() {
                   style={{
                     fontFamily: "var(--mono)",
                     fontSize: 11,
-                    color: kindColor,
+                    color: colorForKind(selected.kind),
                     fontWeight: 600,
                     letterSpacing: "0.06em",
                   }}
@@ -623,6 +800,30 @@ export default function App() {
                 )}
                 <div style={{ flex: 1 }} />
                 <button
+                  onClick={() => {
+                    if (showSaveBar) return;
+                    setSaveLabel(selected.name);
+                    setShowSaveBar(true);
+                  }}
+                  disabled={showSaveBar}
+                  title="Save this query"
+                  style={{
+                    height: 28,
+                    padding: "0 10px",
+                    background: "none",
+                    border: "1px solid var(--border2)",
+                    borderRadius: 3,
+                    cursor: showSaveBar ? "default" : "pointer",
+                    fontFamily: "var(--mono)",
+                    fontSize: 11,
+                    fontWeight: 600,
+                    color: showSaveBar ? "var(--border2)" : "var(--muted)",
+                    letterSpacing: "0.06em",
+                  }}
+                >
+                  SAVE
+                </button>
+                <button
                   onClick={run}
                   disabled={running}
                   style={{
@@ -657,6 +858,75 @@ export default function App() {
                   ⌘↵
                 </span>
               </div>
+
+              {showSaveBar && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    padding: "6px 16px",
+                    borderBottom: "1px solid var(--border)",
+                    background: "var(--surface)",
+                    flexShrink: 0,
+                  }}
+                >
+                  <input
+                    value={saveLabel}
+                    onChange={(e) => setSaveLabel(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") confirmSaveQuery();
+                      if (e.key === "Escape") setShowSaveBar(false);
+                    }}
+                    placeholder="Name for this saved query"
+                    autoFocus
+                    spellCheck={false}
+                    style={{
+                      flex: 1,
+                      background: "var(--surface2)",
+                      border: "1px solid var(--border)",
+                      borderRadius: 3,
+                      padding: "5px 8px",
+                      fontFamily: "var(--mono)",
+                      fontSize: 11,
+                      color: "var(--text)",
+                      outline: "none",
+                      caretColor: "var(--accent)",
+                    }}
+                  />
+                  <button
+                    onClick={confirmSaveQuery}
+                    style={{
+                      background: "var(--accent)",
+                      border: "none",
+                      borderRadius: 3,
+                      padding: "5px 10px",
+                      cursor: "pointer",
+                      fontFamily: "var(--mono)",
+                      fontSize: 10,
+                      fontWeight: 600,
+                      color: "#fff",
+                      letterSpacing: "0.05em",
+                    }}
+                  >
+                    SAVE
+                  </button>
+                  <button
+                    onClick={() => setShowSaveBar(false)}
+                    style={{
+                      background: "none",
+                      border: "none",
+                      cursor: "pointer",
+                      fontFamily: "var(--mono)",
+                      fontSize: 10,
+                      color: "var(--muted)",
+                      letterSpacing: "0.05em",
+                    }}
+                  >
+                    CANCEL
+                  </button>
+                </div>
+              )}
 
               <div style={{ height: `${editorHeight}%`, overflow: "hidden", position: "relative" }}>
                 <div
@@ -917,7 +1187,7 @@ export default function App() {
                       style={{
                         fontFamily: "var(--mono)",
                         fontSize: 10,
-                        color: kindColor,
+                        color: colorForKind(selected.kind),
                         opacity: 0.8,
                       }}
                     >
